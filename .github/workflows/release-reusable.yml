@@ -47,6 +47,26 @@ on:
         required: false
         type: string
         default: ''
+      fallback_notes_file:
+        description: 'Optional repo file (e.g. docs/alpha.md) to use as release notes if .github/release-notes/<tag>.md does not exist'
+        required: false
+        type: string
+        default: ''
+      release_title_prefix:
+        description: 'Title prefix for draft releases (defaults to artifact_prefix)'
+        required: false
+        type: string
+        default: ''
+      post_windows_layout_cmd:
+        description: 'Optional command to run after laying out the Windows setup folder'
+        required: false
+        type: string
+        default: ''
+      gradle_init_script:
+        description: 'Optional Gradle init script path in caller repo to install before assembleRelease'
+        required: false
+        type: string
+        default: ''
     secrets:
       ANDROID_KEYSTORE_BASE64:
         required: false
@@ -70,6 +90,7 @@ env:
   GAME_ID: ${{ inputs.game_id }}
   ARTIFACT_PREFIX: ${{ inputs.artifact_prefix != '' && inputs.artifact_prefix || inputs.game_id }}
   ANDROID_APP_NAME: ${{ inputs.android_app_name != '' && inputs.android_app_name || inputs.game_id }}
+  RELEASE_TITLE_PREFIX: ${{ inputs.release_title_prefix != '' && inputs.release_title_prefix || (inputs.artifact_prefix != '' && inputs.artifact_prefix || inputs.game_id) }}
 
 jobs:
   audit:
@@ -202,7 +223,12 @@ jobs:
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
           ANDROID_APPLICATION_ID: ${{ inputs.android_application_id }}
+          GRADLE_INIT_SCRIPT: ${{ inputs.gradle_init_script }}
         run: |
+          if [ -n "$GRADLE_INIT_SCRIPT" ] && [ -f "$GRADLE_INIT_SCRIPT" ]; then
+            mkdir -p "$HOME/.gradle/init.d"
+            cp "$GRADLE_INIT_SCRIPT" "$HOME/.gradle/init.d/${GAME_ID}.gradle"
+          fi
           if [ "${{ github.ref_type }}" = tag ]; then version="${{ github.ref_name }}"; else version="$(echo ${{ github.sha }} | cut -c1-7)"; fi
           code=$(echo "$version" | sed -nE 's/^v([0-9]+)\.([0-9]+)\.([0-9]+)$/\1 \2 \3/p' | awk '{ print $1 * 10000 + $2 * 100 + $3 }')
           code=${code:-${{ github.run_number }}}
@@ -267,7 +293,7 @@ jobs:
 
       - name: Download the setup's files
         timeout-minutes: 16
-        run: python -I third_party/recomp/tools/ci-retry.py --attempts 3 --minutes 5 -- python -I third_party/recomp/tools/make-setup.py download third_party/recomp/tools/setup-windows.json --out "build/release/$env:GAME_ID"
+        run: python -I third_party/recomp/tools/ci-retry.py --attempts 3 --minutes 5 -- python -I third_party/recomp/tools/make-setup.py download third_party/recomp/tools/setup-windows.json --out "build/release/$env:ARTIFACT_PREFIX"
 
       - if: steps.setup-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
@@ -317,6 +343,8 @@ jobs:
 
       - name: Lay out the setup
         shell: pwsh
+        env:
+          POST_WINDOWS_LAYOUT_CMD: ${{ inputs.post_windows_layout_cmd }}
         run: |
           $version = if ('${{ github.ref_type }}' -eq 'tag') { '${{ github.ref_name }}' } else { '${{ github.sha }}'.Substring(0, 7) }
           $name = "$env:ARTIFACT_PREFIX-$version-windows"
@@ -325,7 +353,12 @@ jobs:
           }
           $apk = @(Get-ChildItem build/apk/*.apk -ErrorAction SilentlyContinue | Select-Object -First 1 | ForEach-Object { '--apk', $_.FullName })
           python -I third_party/recomp/tools/make-setup.py build third_party/recomp/tools/setup-windows.json `
-            --project . --bin build/vita3k-games/bin/RelWithDebInfo --out "build/release/$env:GAME_ID" @apk --zip --archive "build/release/$name"
+            --project . --bin build/vita3k-games/bin/RelWithDebInfo --out "build/release/$env:ARTIFACT_PREFIX" @apk --zip --archive "build/release/$name"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if ($env:POST_WINDOWS_LAYOUT_CMD) {
+            Invoke-Expression $env:POST_WINDOWS_LAYOUT_CMD
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
           $zip = "build/release/$name.zip"
           $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
           [IO.File]::WriteAllText("$PWD/build/release/$name.zip.sha256", "$hash  $name.zip`n")
@@ -335,7 +368,7 @@ jobs:
         timeout-minutes: 8
         shell: pwsh
         run: |
-          & "build/release/$env:GAME_ID/setup/python/python.exe" -I third_party/recomp/recomp/tests/smoke_module.py "build/release/$env:GAME_ID/setup/toolchain"
+          & "build/release/$env:ARTIFACT_PREFIX/setup/python/python.exe" -I third_party/recomp/recomp/tests/smoke_module.py "build/release/$env:ARTIFACT_PREFIX/setup/toolchain"
 
       - uses: actions/attest-build-provenance@v3
         timeout-minutes: 10
@@ -386,7 +419,7 @@ jobs:
 
       - name: Download the setup's files
         timeout-minutes: 16
-        run: $PY -I third_party/recomp/tools/ci-retry.py --attempts 3 --minutes 5 -- $PY -I third_party/recomp/tools/make-setup.py download third_party/recomp/tools/setup-linux.json --out "build/release/$GAME_ID"
+        run: $PY -I third_party/recomp/tools/ci-retry.py --attempts 3 --minutes 5 -- $PY -I third_party/recomp/tools/make-setup.py download third_party/recomp/tools/setup-linux.json --out "build/release/$ARTIFACT_PREFIX"
 
       - if: steps.setup-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
@@ -438,7 +471,7 @@ jobs:
             $PY -I third_party/recomp/tools/stamp-recomplauncher.py recomplauncher.json "$version"
           fi
           $PY -I third_party/recomp/tools/make-setup.py build third_party/recomp/tools/setup-linux.json \
-            --project . --bin build/vita3k-games/bin/RelWithDebInfo --out "build/release/$GAME_ID" \
+            --project . --bin build/vita3k-games/bin/RelWithDebInfo --out "build/release/$ARTIFACT_PREFIX" \
             $(ls build/apk/*.apk 2>/dev/null | head -1 | sed 's/^/--apk /') --zip --archive "build/release/$name"
           tgz="build/release/$name.tar.gz"
           (cd build/release && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
@@ -447,7 +480,7 @@ jobs:
       - name: Test the shipped Linux toolchain
         timeout-minutes: 8
         run: |
-          "build/release/$GAME_ID/setup/python/bin/python3" -I third_party/recomp/recomp/tests/smoke_module.py "build/release/$GAME_ID/setup/toolchain"
+          "build/release/$ARTIFACT_PREFIX/setup/python/bin/python3" -I third_party/recomp/recomp/tests/smoke_module.py "build/release/$ARTIFACT_PREFIX/setup/toolchain"
 
       - uses: actions/attest-build-provenance@v3
         timeout-minutes: 10
@@ -491,7 +524,7 @@ jobs:
 
       - name: Download the setup's files
         timeout-minutes: 16
-        run: python -I third_party/recomp/tools/ci-retry.py --attempts 3 --minutes 5 -- python -I third_party/recomp/tools/make-setup.py download third_party/recomp/tools/setup-macos.json --out "build/release/$GAME_ID"
+        run: python -I third_party/recomp/tools/ci-retry.py --attempts 3 --minutes 5 -- python -I third_party/recomp/tools/make-setup.py download third_party/recomp/tools/setup-macos.json --out "build/release/$ARTIFACT_PREFIX"
 
       - if: steps.setup-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
@@ -547,17 +580,17 @@ jobs:
             python -I third_party/recomp/tools/stamp-recomplauncher.py recomplauncher.json "$version"
           fi
           python -I third_party/recomp/tools/make-setup.py build third_party/recomp/tools/setup-macos.json \
-            --project . --bin build/vita3k-games/bin/RelWithDebInfo --out "build/release/$GAME_ID" \
+            --project . --bin build/vita3k-games/bin/RelWithDebInfo --out "build/release/$ARTIFACT_PREFIX" \
             $(ls build/apk/*.apk 2>/dev/null | head -1 | sed 's/^/--apk /')
-          (cd build/release && zip -qry "$name.zip" "$GAME_ID" && shasum -a 256 "$name.zip" > "$name.zip.sha256")
+          (cd build/release && zip -qry "$name.zip" "$ARTIFACT_PREFIX" && shasum -a 256 "$name.zip" > "$name.zip.sha256")
           echo "ZIP=build/release/$name.zip" >> "$GITHUB_ENV"
 
       - name: Test the shipped macOS toolchain
         timeout-minutes: 8
         run: |
           unzip -q "$ZIP" -d build/unpacked
-          test -x "build/unpacked/$GAME_ID/$MACOS_APP_NAME.app/Contents/MacOS/$GAME_ID"
-          "build/unpacked/$GAME_ID/setup/python/bin/python3" -I third_party/recomp/recomp/tests/smoke_module.py "build/unpacked/$GAME_ID/setup/toolchain"
+          test -x "build/unpacked/$ARTIFACT_PREFIX/$MACOS_APP_NAME.app/Contents/MacOS/$GAME_ID"
+          "build/unpacked/$ARTIFACT_PREFIX/setup/python/bin/python3" -I third_party/recomp/recomp/tests/smoke_module.py "build/unpacked/$ARTIFACT_PREFIX/setup/toolchain"
 
       - uses: actions/attest-build-provenance@v3
         timeout-minutes: 10
@@ -573,17 +606,20 @@ jobs:
             ${{ env.ZIP }}.sha256
 
   release:
-    if: github.ref_type == 'tag'
+    if: always() && github.ref_type == 'tag' && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
     needs: [android, windows, linux, macos]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
       FALLBACK_NOTES: ${{ inputs.fallback_notes }}
+      FALLBACK_NOTES_FILE: ${{ inputs.fallback_notes_file }}
     steps:
       - uses: actions/checkout@v7
         timeout-minutes: 10
         with:
-          sparse-checkout: .github/release-notes
+          sparse-checkout: |
+            .github/release-notes
+            docs
 
       - uses: actions/download-artifact@v7
         timeout-minutes: 10
@@ -599,10 +635,12 @@ jobs:
           notes=".github/release-notes/${{ github.ref_name }}.md"
           if [ -f "$notes" ]; then
             set -- --notes-file "$notes"
+          elif [ -n "$FALLBACK_NOTES_FILE" ] && [ -f "$FALLBACK_NOTES_FILE" ]; then
+            set -- --notes-file "$FALLBACK_NOTES_FILE"
           elif [ -n "$FALLBACK_NOTES" ]; then
             set -- --notes "$FALLBACK_NOTES"
           else
-            set -- --notes "Draft release ${ARTIFACT_PREFIX} ${{ github.ref_name }}. See README.txt inside each archive and verify SHA-256 / gh attestation verify."
+            set -- --notes "Draft release ${RELEASE_TITLE_PREFIX} ${{ github.ref_name }}. See README.txt inside each archive and verify SHA-256 / gh attestation verify."
           fi
           gh release create '${{ github.ref_name }}' dist/* --repo '${{ github.repository }}' --draft \
-            --title "${ARTIFACT_PREFIX} ${{ github.ref_name }}" "$@"
+            --title "${RELEASE_TITLE_PREFIX} ${{ github.ref_name }}" "$@"
