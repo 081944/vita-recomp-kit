@@ -13,7 +13,7 @@ pkgs, licences (work.bin, .rif, zRIF), firmware, generated C++, screenshots,
 recordings or logs. Each game project keeps those in its own ignored
 directories and passes their paths in.
 
-**Licence:** MIT (LICENSE).
+**Licence:** [MITNC-1.0](https://github.com/the-shop/mitnc) ([LICENSE](LICENSE)).
 
 ## Contents
 
