@@ -1,0 +1,646 @@
+# Shared reusable release workflow for Vita static-recompilation ports (ss-delta, utakata, re-nova).
+# Call from each game repo's .github/workflows/release.yml with `secrets: inherit`.
+name: Reusable setup release
+
+on:
+  workflow_call:
+    inputs:
+      game_id:
+        description: 'CMake target / executable / folder id (e.g. ss-delta, shinobido2, re-nova)'
+        required: true
+        type: string
+      artifact_prefix:
+        description: 'Prefix for release archive and APK filenames (defaults to game_id)'
+        required: false
+        type: string
+        default: ''
+      android_application_id:
+        description: 'Android applicationId (e.g. io.github.vitarecomps.ssdelta)'
+        required: true
+        type: string
+      android_app_name:
+        description: 'Android launcher app name (defaults to game_id)'
+        required: false
+        type: string
+        default: ''
+      macos_app_name:
+        description: 'Display name of the macOS .app bundle (e.g. Soul Sacrifice Delta)'
+        required: true
+        type: string
+      platforms:
+        description: 'Platforms to build: all, or comma-separated android, windows, linux, macos'
+        required: false
+        type: string
+        default: 'all'
+      extra_test_targets:
+        description: 'Space-separated extra CMake runtime test targets to build alongside the game'
+        required: false
+        type: string
+        default: 'cooperative_pause_tests kernel_pause_tests audio_pause_tests profile_parity_tests quick_exit_tests trophy_viewer_tests'
+      ctest_regex:
+        description: 'CTest -R regex for runtime tests'
+        required: false
+        type: string
+        default: '^(cooperative_pause|kernel_pause|audio_pause|profile_parity|quick_exit|trophy_viewer)$'
+      fallback_notes:
+        description: 'Fallback draft release notes when .github/release-notes/<tag>.md does not exist'
+        required: false
+        type: string
+        default: ''
+      fallback_notes_file:
+        description: 'Optional repo file (e.g. docs/alpha.md) to use as release notes if .github/release-notes/<tag>.md does not exist'
+        required: false
+        type: string
+        default: ''
+      release_title_prefix:
+        description: 'Title prefix for draft releases (defaults to artifact_prefix)'
+        required: false
+        type: string
+        default: ''
+      post_windows_layout_cmd:
+        description: 'Optional command to run after laying out the Windows setup folder'
+        required: false
+        type: string
+        default: ''
+      gradle_init_script:
+        description: 'Optional Gradle init script path in caller repo to install before assembleRelease'
+        required: false
+        type: string
+        default: ''
+    secrets:
+      ANDROID_KEYSTORE_BASE64:
+        required: false
+      ANDROID_KEYSTORE_PASSWORD:
+        required: false
+      ANDROID_KEY_ALIAS:
+        required: false
+      ANDROID_KEY_PASSWORD:
+        required: false
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+  actions: read
+
+env:
+  SCCACHE_GHA_ENABLED: 'true'
+  CMAKE_C_COMPILER_LAUNCHER: sccache
+  CMAKE_CXX_COMPILER_LAUNCHER: sccache
+  GAME_ID: ${{ inputs.game_id }}
+  ARTIFACT_PREFIX: ${{ inputs.artifact_prefix != '' && inputs.artifact_prefix || inputs.game_id }}
+  ANDROID_APP_NAME: ${{ inputs.android_app_name != '' && inputs.android_app_name || inputs.game_id }}
+  RELEASE_TITLE_PREFIX: ${{ inputs.release_title_prefix != '' && inputs.release_title_prefix || (inputs.artifact_prefix != '' && inputs.artifact_prefix || inputs.game_id) }}
+
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        timeout-minutes: 10
+        with:
+          fetch-depth: 0
+          submodules: recursive
+
+      - uses: actions/setup-python@v6
+        timeout-minutes: 5
+        with:
+          python-version: '3.12'
+
+      - name: Shared submodule & Profile parity summary
+        run: |
+          python -I third_party/recomp/tools/fleet-audit.py pre-release --project . >> "$GITHUB_STEP_SUMMARY" || true
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          python -I third_party/recomp/tools/fleet-audit.py pre-release --project . --markdown >> "$GITHUB_STEP_SUMMARY" || true
+
+  android:
+    if: inputs.platforms == 'all' || contains(inputs.platforms, 'android')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      NDK_VERSION: 29.0.14206865
+    steps:
+      - uses: actions/checkout@v7
+        timeout-minutes: 10
+        with:
+          submodules: recursive
+
+      - uses: actions/setup-java@v5
+        timeout-minutes: 5
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+          cache-dependency-path: |
+            third_party/vita3k/android/gradle/wrapper/gradle-wrapper.properties
+            third_party/vita3k/vita3k/game-frontend/android/*.gradle
+            third_party/vita3k/vita3k/game-frontend/android/*.gradle.kts
+
+      - uses: actions/setup-python@v6
+        timeout-minutes: 5
+        with:
+          python-version: '3.12'
+
+      - id: tools-cache
+        uses: actions/cache/restore@v6
+        timeout-minutes: 5
+        with:
+          path: build/android/downloads
+          key: android-build-tools-${{ hashFiles('third_party/recomp/tools/android-build-tools.json') }}
+
+      - name: Download the build tools for the device
+        timeout-minutes: 16
+        run: |
+          python -I third_party/recomp/tools/ci-retry.py --attempts 3 --minutes 5 -- python -I -c "import json, sys; sys.path.insert(0, sys.argv[1]); import toolchain; toolchain.download(json.load(open(sys.argv[2], encoding='utf-8')), sys.argv[3])" \
+            third_party/recomp/tools third_party/recomp/tools/android-build-tools.json build/android/downloads
+
+      - if: steps.tools-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        timeout-minutes: 5
+        with:
+          path: build/android/downloads
+          key: ${{ steps.tools-cache.outputs.cache-primary-key }}
+
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        timeout-minutes: 5
+
+      - name: NDK r29, platform 35, build-tools 35, Ninja
+        timeout-minutes: 15
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q ninja-build
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" "platforms;android-35" "build-tools;35.0.0" > /dev/null
+          echo "NDK=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+
+      - uses: ./third_party/recomp/.github/actions/vita3k-dependencies
+        timeout-minutes: 10
+        with:
+          build: build/vita3k-android
+          ffmpeg: ffmpeg-android-arm64.zip
+
+      - name: Configure Android
+        timeout-minutes: 31
+        run: |
+          python -I third_party/recomp/tools/ci-retry.py --attempts 3 --minutes 10 -- cmake -S third_party/vita3k -B build/vita3k-android -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=28 -DCMAKE_BUILD_TYPE=RelWithDebInfo -DVITA3K_GAMES_ONLY=ON \
+            -DUSE_DISCORD_RICH_PRESENCE=OFF
+
+      - name: Build Android native library (NDK, games only)
+        run: |
+          cmake --build build/vita3k-android --target "$GAME_ID"
+          sccache --show-stats
+          mkdir -p build/android/jniLibs/arm64-v8a
+          for f in build/vita3k-android/bin/*.so; do
+            "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-debug -o "build/android/jniLibs/arm64-v8a/$(basename "$f")" "$f"
+          done
+          ls -la build/android/jniLibs/arm64-v8a
+
+      - name: The build tools for the device
+        run: |
+          python -I third_party/recomp/tools/android-build-tools.py third_party/recomp/tools/android-build-tools.json \
+            build/android/buildtools --ndk "$NDK" --project . --cache build/android/downloads
+
+      - uses: actions/cache@v6
+        timeout-minutes: 5
+        with:
+          path: build/android/host-zig/downloads
+          key: android-host-zig-${{ hashFiles('third_party/recomp/tools/toolchain-linux.json') }}
+
+      - name: Test the Android AOT build
+        timeout-minutes: 23
+        run: |
+          python -I third_party/recomp/tools/ci-retry.py --attempts 3 --minutes 5 -- python -I third_party/recomp/tools/toolchain.py fetch third_party/recomp/tools/toolchain-linux.json build/android/host-zig
+          python -I third_party/recomp/tools/ci-retry.py --attempts 3 --minutes 2 -- python -m pip install --disable-pip-version-check capstone==5.0.7 PyYAML==6.0.3
+          python -I third_party/recomp/recomp/tests/smoke_module.py --android build/android/host-zig
+
+      - name: Pack and sign the APK
+        timeout-minutes: 25
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_APPLICATION_ID: ${{ inputs.android_application_id }}
+          GRADLE_INIT_SCRIPT: ${{ inputs.gradle_init_script }}
+        run: |
+          if [ -n "$GRADLE_INIT_SCRIPT" ] && [ -f "$GRADLE_INIT_SCRIPT" ]; then
+            mkdir -p "$HOME/.gradle/init.d"
+            cp "$GRADLE_INIT_SCRIPT" "$HOME/.gradle/init.d/${GAME_ID}.gradle"
+          fi
+          if [ "${{ github.ref_type }}" = tag ]; then version="${{ github.ref_name }}"; else version="$(echo ${{ github.sha }} | cut -c1-7)"; fi
+          code=$(echo "$version" | sed -nE 's/^v([0-9]+)\.([0-9]+)\.([0-9]+)$/\1 \2 \3/p' | awk '{ print $1 * 10000 + $2 * 100 + $3 }')
+          code=${code:-${{ github.run_number }}}
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            trap 'rm -f "$RUNNER_TEMP/release.jks"' EXIT
+            export ANDROID_KEYSTORE="$RUNNER_TEMP/release.jks"
+          elif [ "${{ github.ref_type }}" = tag ]; then
+            echo "::error::no release key (secrets.ANDROID_KEYSTORE_BASE64): a release APK must be signed with it"; exit 1
+          else
+            echo "::warning::no release key: the APK is signed with a debug key and can't update a release's install"
+          fi
+          python -I third_party/recomp/tools/ci-retry.py --attempts 3 --minutes 8 -- \
+            bash third_party/vita3k/android/gradlew -p third_party/vita3k/vita3k/game-frontend/android assembleRelease \
+            --no-daemon --console=plain -Pgame="$GAME_ID" -PapplicationId="$ANDROID_APPLICATION_ID" -PappName="$ANDROID_APP_NAME" \
+            -PversionName="${version#v}" -PversionCode="$code" -PjniLibsDir="$PWD/build/android/jniLibs" \
+            -PbuildToolsDir="$PWD/build/android/buildtools"
+          name="${ARTIFACT_PREFIX}-${version}-android.apk"
+          mkdir -p build/release
+          cp third_party/vita3k/vita3k/game-frontend/android/build/outputs/apk/release/game-frontend-release.apk "build/release/$name"
+          (cd build/release && sha256sum "$name" > "$name.sha256")
+          echo "APK=build/release/$name" >> "$GITHUB_ENV"
+
+      - uses: actions/attest-build-provenance@v3
+        timeout-minutes: 10
+        with:
+          subject-path: ${{ env.APK }}
+
+      - uses: actions/upload-artifact@v7
+        timeout-minutes: 10
+        with:
+          name: setup-android
+          path: |
+            ${{ env.APK }}
+            ${{ env.APK }}.sha256
+
+  windows:
+    if: inputs.platforms == 'all' || contains(inputs.platforms, 'windows')
+    runs-on: windows-2025
+    timeout-minutes: 120
+    env:
+      ANDROID: ${{ inputs.platforms == 'all' || contains(inputs.platforms, 'android') }}
+      EXTRA_TEST_TARGETS: ${{ inputs.extra_test_targets }}
+      CTEST_REGEX: ${{ inputs.ctest_regex }}
+    steps:
+      - uses: actions/checkout@v7
+        timeout-minutes: 10
+        with:
+          submodules: recursive
+
+      - uses: actions/setup-python@v6
+        timeout-minutes: 5
+        with:
+          python-version: '3.12'
+
+      - id: setup-cache
+        uses: actions/cache/restore@v6
+        timeout-minutes: 5
+        with:
+          path: build/release/setup-downloads
+          key: setup-windows-${{ hashFiles('third_party/recomp/tools/setup-windows.json', 'third_party/recomp/tools/toolchain-windows.json') }}
+
+      - name: Download the setup's files
+        timeout-minutes: 16
+        run: python -I third_party/recomp/tools/ci-retry.py --attempts 3 --minutes 5 -- python -I third_party/recomp/tools/make-setup.py download third_party/recomp/tools/setup-windows.json --out "build/release/$env:ARTIFACT_PREFIX"
+
+      - if: steps.setup-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        timeout-minutes: 5
+        with:
+          path: build/release/setup-downloads
+          key: ${{ steps.setup-cache.outputs.cache-primary-key }}
+
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        timeout-minutes: 5
+
+      - uses: ./third_party/recomp/.github/actions/vita3k-dependencies
+        timeout-minutes: 10
+        with:
+          build: build/vita3k-games
+          ffmpeg: ffmpeg-windows-x64.zip
+
+      - name: Configure Windows
+        timeout-minutes: 31
+        run: python -I third_party/recomp/tools/ci-retry.py --attempts 3 --minutes 10 -- python -I third_party/recomp/tools/build-vita3k.py --games-only --configure-only --runtime-tests
+
+      - name: Build Windows executable and run runtime tests
+        shell: pwsh
+        run: |
+          $targets = @($env:GAME_ID) + ($env:EXTRA_TEST_TARGETS -split '\s+' | Where-Object { $_ })
+          python -I third_party/recomp/tools/build-vita3k.py --games-only --target @targets
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if ($env:CTEST_REGEX) {
+            ctest --test-dir build/vita3k-games -C RelWithDebInfo -R $env:CTEST_REGEX --output-on-failure
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          sccache --show-stats
+
+      - name: Wait for the APK
+        if: env.ANDROID == 'true'
+        timeout-minutes: 90
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -I third_party/recomp/tools/ci-wait-job.py android --minutes 85
+
+      - uses: actions/download-artifact@v7
+        if: env.ANDROID == 'true'
+        timeout-minutes: 10
+        with:
+          name: setup-android
+          path: build/apk
+
+      - name: Lay out the setup
+        shell: pwsh
+        env:
+          POST_WINDOWS_LAYOUT_CMD: ${{ inputs.post_windows_layout_cmd }}
+        run: |
+          $version = if ('${{ github.ref_type }}' -eq 'tag') { '${{ github.ref_name }}' } else { '${{ github.sha }}'.Substring(0, 7) }
+          $name = "$env:ARTIFACT_PREFIX-$version-windows"
+          if (Test-Path recomplauncher.json) {
+            python -I third_party/recomp/tools/stamp-recomplauncher.py recomplauncher.json $version
+          }
+          $apk = @(Get-ChildItem build/apk/*.apk -ErrorAction SilentlyContinue | Select-Object -First 1 | ForEach-Object { '--apk', $_.FullName })
+          python -I third_party/recomp/tools/make-setup.py build third_party/recomp/tools/setup-windows.json `
+            --project . --bin build/vita3k-games/bin/RelWithDebInfo --out "build/release/$env:ARTIFACT_PREFIX" @apk --zip --archive "build/release/$name"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if ($env:POST_WINDOWS_LAYOUT_CMD) {
+            Invoke-Expression $env:POST_WINDOWS_LAYOUT_CMD
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          $zip = "build/release/$name.zip"
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          [IO.File]::WriteAllText("$PWD/build/release/$name.zip.sha256", "$hash  $name.zip`n")
+          "ZIP=$zip" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+
+      - name: Test the shipped Windows toolchain
+        timeout-minutes: 8
+        shell: pwsh
+        run: |
+          & "build/release/$env:ARTIFACT_PREFIX/setup/python/python.exe" -I third_party/recomp/recomp/tests/smoke_module.py "build/release/$env:ARTIFACT_PREFIX/setup/toolchain"
+
+      - uses: actions/attest-build-provenance@v3
+        timeout-minutes: 10
+        with:
+          subject-path: ${{ env.ZIP }}
+
+      - uses: actions/upload-artifact@v7
+        timeout-minutes: 10
+        with:
+          name: setup-windows
+          path: |
+            ${{ env.ZIP }}
+            ${{ env.ZIP }}.sha256
+
+  linux:
+    if: inputs.platforms == 'all' || contains(inputs.platforms, 'linux')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    container: registry.gitlab.steamos.cloud/steamrt/sniper/sdk:3.0.20261021.266025
+    env:
+      ANDROID: ${{ inputs.platforms == 'all' || contains(inputs.platforms, 'android') }}
+      EXTRA_TEST_TARGETS: ${{ inputs.extra_test_targets }}
+      CTEST_REGEX: ${{ inputs.ctest_regex }}
+    steps:
+      - uses: actions/checkout@v7
+        timeout-minutes: 10
+        with:
+          submodules: recursive
+
+      - name: Python 3.12 (the setup's own, python-build-standalone; the SDK has 3.9)
+        timeout-minutes: 10
+        run: |
+          read -r url sha <<EOF
+          $(python3 -c "import json; f = next(f for f in json.load(open('third_party/recomp/tools/setup-linux.json'))['files'] if f['kind'] == 'python'); print(f['url'], f['sha256'])")
+          EOF
+          curl -sSfL --retry 3 --retry-all-errors --connect-timeout 30 --speed-limit 262144 --speed-time 30 --max-time 300 \
+            -o /tmp/python.tar.gz "$url"
+          echo "$sha  /tmp/python.tar.gz" | sha256sum -c -
+          mkdir -p /opt/python && tar -xzf /tmp/python.tar.gz -C /opt/python --strip-components=1
+          echo "PY=/opt/python/bin/python3" >> "$GITHUB_ENV"
+
+      - id: setup-cache
+        uses: actions/cache/restore@v6
+        timeout-minutes: 5
+        with:
+          path: build/release/setup-downloads
+          key: setup-linux-${{ hashFiles('third_party/recomp/tools/setup-linux.json', 'third_party/recomp/tools/toolchain-linux.json') }}
+
+      - name: Download the setup's files
+        timeout-minutes: 16
+        run: $PY -I third_party/recomp/tools/ci-retry.py --attempts 3 --minutes 5 -- $PY -I third_party/recomp/tools/make-setup.py download third_party/recomp/tools/setup-linux.json --out "build/release/$ARTIFACT_PREFIX"
+
+      - if: steps.setup-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        timeout-minutes: 5
+        with:
+          path: build/release/setup-downloads
+          key: ${{ steps.setup-cache.outputs.cache-primary-key }}
+
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        timeout-minutes: 5
+
+      - uses: ./third_party/recomp/.github/actions/vita3k-dependencies
+        timeout-minutes: 10
+        with:
+          build: build/vita3k-games
+          ffmpeg: ffmpeg-linux-x64.zip
+
+      - name: Configure Linux
+        timeout-minutes: 31
+        run: $PY -I third_party/recomp/tools/ci-retry.py --attempts 3 --minutes 10 -- $PY -I third_party/recomp/tools/build-vita3k.py --configure-only --runtime-tests
+
+      - name: Build Linux executable and run runtime tests
+        run: |
+          $PY -I third_party/recomp/tools/build-vita3k.py --target "$GAME_ID" $EXTRA_TEST_TARGETS
+          if [ -n "$CTEST_REGEX" ]; then
+            ctest --test-dir build/vita3k-games -C RelWithDebInfo -R "$CTEST_REGEX" --output-on-failure
+          fi
+          sccache --show-stats
+
+      - name: Wait for the APK
+        if: env.ANDROID == 'true'
+        timeout-minutes: 90
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: $PY -I third_party/recomp/tools/ci-wait-job.py android --minutes 85
+
+      - uses: actions/download-artifact@v7
+        if: env.ANDROID == 'true'
+        timeout-minutes: 10
+        with:
+          name: setup-android
+          path: build/apk
+
+      - name: Lay out the setup
+        run: |
+          if [ "${{ github.ref_type }}" = tag ]; then version="${{ github.ref_name }}"; else version="$(echo ${{ github.sha }} | cut -c1-7)"; fi
+          name="${ARTIFACT_PREFIX}-${version}-linux"
+          if [ -f recomplauncher.json ]; then
+            $PY -I third_party/recomp/tools/stamp-recomplauncher.py recomplauncher.json "$version"
+          fi
+          $PY -I third_party/recomp/tools/make-setup.py build third_party/recomp/tools/setup-linux.json \
+            --project . --bin build/vita3k-games/bin/RelWithDebInfo --out "build/release/$ARTIFACT_PREFIX" \
+            $(ls build/apk/*.apk 2>/dev/null | head -1 | sed 's/^/--apk /') --zip --archive "build/release/$name"
+          tgz="build/release/$name.tar.gz"
+          (cd build/release && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
+          echo "TGZ=$tgz" >> "$GITHUB_ENV"
+
+      - name: Test the shipped Linux toolchain
+        timeout-minutes: 8
+        run: |
+          "build/release/$ARTIFACT_PREFIX/setup/python/bin/python3" -I third_party/recomp/recomp/tests/smoke_module.py "build/release/$ARTIFACT_PREFIX/setup/toolchain"
+
+      - uses: actions/attest-build-provenance@v3
+        timeout-minutes: 10
+        with:
+          subject-path: ${{ env.TGZ }}
+
+      - uses: actions/upload-artifact@v7
+        timeout-minutes: 10
+        with:
+          name: setup-linux
+          path: |
+            ${{ env.TGZ }}
+            ${{ env.TGZ }}.sha256
+
+  macos:
+    if: inputs.platforms == 'all' || contains(inputs.platforms, 'macos')
+    runs-on: macos-15
+    timeout-minutes: 120
+    env:
+      ANDROID: ${{ inputs.platforms == 'all' || contains(inputs.platforms, 'android') }}
+      EXTRA_TEST_TARGETS: ${{ inputs.extra_test_targets }}
+      CTEST_REGEX: ${{ inputs.ctest_regex }}
+      MACOS_APP_NAME: ${{ inputs.macos_app_name }}
+    steps:
+      - uses: actions/checkout@v7
+        timeout-minutes: 10
+        with:
+          submodules: recursive
+
+      - uses: actions/setup-python@v6
+        timeout-minutes: 5
+        with:
+          python-version: '3.12'
+
+      - id: setup-cache
+        uses: actions/cache/restore@v6
+        timeout-minutes: 5
+        with:
+          path: build/release/setup-downloads
+          key: setup-macos-${{ hashFiles('third_party/recomp/tools/setup-macos.json', 'third_party/recomp/tools/toolchain-macos.json') }}
+
+      - name: Download the setup's files
+        timeout-minutes: 16
+        run: python -I third_party/recomp/tools/ci-retry.py --attempts 3 --minutes 5 -- python -I third_party/recomp/tools/make-setup.py download third_party/recomp/tools/setup-macos.json --out "build/release/$ARTIFACT_PREFIX"
+
+      - if: steps.setup-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        timeout-minutes: 5
+        with:
+          path: build/release/setup-downloads
+          key: ${{ steps.setup-cache.outputs.cache-primary-key }}
+
+      - name: Ninja
+        timeout-minutes: 7
+        run: python -I third_party/recomp/tools/ci-retry.py --attempts 3 --minutes 2 -- python -m pip install --disable-pip-version-check ninja==1.13.2
+
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        timeout-minutes: 5
+
+      - uses: ./third_party/recomp/.github/actions/vita3k-dependencies
+        timeout-minutes: 10
+        with:
+          build: build/vita3k-games
+          ffmpeg: ffmpeg-macos-arm64.zip
+
+      - name: Configure macOS
+        timeout-minutes: 31
+        run: python -I third_party/recomp/tools/ci-retry.py --attempts 3 --minutes 10 -- python -I third_party/recomp/tools/build-vita3k.py --configure-only --runtime-tests
+
+      - name: Build macOS executable and run runtime tests
+        run: |
+          python -I third_party/recomp/tools/build-vita3k.py --target "$GAME_ID" $EXTRA_TEST_TARGETS
+          if [ -n "$CTEST_REGEX" ]; then
+            ctest --test-dir build/vita3k-games -C RelWithDebInfo -R "$CTEST_REGEX" --output-on-failure
+          fi
+          sccache --show-stats
+
+      - name: Wait for the APK
+        if: env.ANDROID == 'true'
+        timeout-minutes: 90
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -I third_party/recomp/tools/ci-wait-job.py android --minutes 85
+
+      - uses: actions/download-artifact@v7
+        if: env.ANDROID == 'true'
+        timeout-minutes: 10
+        with:
+          name: setup-android
+          path: build/apk
+
+      - name: Lay out the setup
+        run: |
+          if [ "${{ github.ref_type }}" = tag ]; then version="${{ github.ref_name }}"; else version="$(echo ${{ github.sha }} | cut -c1-7)"; fi
+          name="${ARTIFACT_PREFIX}-${version}-macos"
+          if [ -f recomplauncher.json ]; then
+            python -I third_party/recomp/tools/stamp-recomplauncher.py recomplauncher.json "$version"
+          fi
+          python -I third_party/recomp/tools/make-setup.py build third_party/recomp/tools/setup-macos.json \
+            --project . --bin build/vita3k-games/bin/RelWithDebInfo --out "build/release/$ARTIFACT_PREFIX" \
+            $(ls build/apk/*.apk 2>/dev/null | head -1 | sed 's/^/--apk /')
+          (cd build/release && zip -qry "$name.zip" "$ARTIFACT_PREFIX" && shasum -a 256 "$name.zip" > "$name.zip.sha256")
+          echo "ZIP=build/release/$name.zip" >> "$GITHUB_ENV"
+
+      - name: Test the shipped macOS toolchain
+        timeout-minutes: 8
+        run: |
+          unzip -q "$ZIP" -d build/unpacked
+          test -x "build/unpacked/$ARTIFACT_PREFIX/$MACOS_APP_NAME.app/Contents/MacOS/$GAME_ID"
+          "build/unpacked/$ARTIFACT_PREFIX/setup/python/bin/python3" -I third_party/recomp/recomp/tests/smoke_module.py "build/unpacked/$ARTIFACT_PREFIX/setup/toolchain"
+
+      - uses: actions/attest-build-provenance@v3
+        timeout-minutes: 10
+        with:
+          subject-path: ${{ env.ZIP }}
+
+      - uses: actions/upload-artifact@v7
+        timeout-minutes: 10
+        with:
+          name: setup-macos
+          path: |
+            ${{ env.ZIP }}
+            ${{ env.ZIP }}.sha256
+
+  release:
+    if: always() && github.ref_type == 'tag' && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
+    needs: [android, windows, linux, macos]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      FALLBACK_NOTES: ${{ inputs.fallback_notes }}
+      FALLBACK_NOTES_FILE: ${{ inputs.fallback_notes_file }}
+    steps:
+      - uses: actions/checkout@v7
+        timeout-minutes: 10
+        with:
+          sparse-checkout: |
+            .github/release-notes
+            docs
+
+      - uses: actions/download-artifact@v7
+        timeout-minutes: 10
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Draft release
+        timeout-minutes: 10
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          notes=".github/release-notes/${{ github.ref_name }}.md"
+          if [ -f "$notes" ]; then
+            set -- --notes-file "$notes"
+          elif [ -n "$FALLBACK_NOTES_FILE" ] && [ -f "$FALLBACK_NOTES_FILE" ]; then
+            set -- --notes-file "$FALLBACK_NOTES_FILE"
+          elif [ -n "$FALLBACK_NOTES" ]; then
+            set -- --notes "$FALLBACK_NOTES"
+          else
+            set -- --notes "Draft release ${RELEASE_TITLE_PREFIX} ${{ github.ref_name }}. See README.txt inside each archive and verify SHA-256 / gh attestation verify."
+          fi
+          gh release create '${{ github.ref_name }}' dist/* --repo '${{ github.repository }}' --draft \
+            --title "${RELEASE_TITLE_PREFIX} ${{ github.ref_name }}" "$@"
