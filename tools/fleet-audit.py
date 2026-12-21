@@ -95,6 +95,53 @@ def git_log_range(repo: Path, old_sha: str, new_sha: str) -> list[tuple[str, str
     return commits
 
 
+def compare_pin(
+    repo: Path, pin: str | None, head: str | None, project_id: str, short_len: int
+) -> dict[str, object]:
+    """Compare a project's pinned submodule SHA against the shared upstream HEAD."""
+    if not pin:
+        return {'status': 'missing', 'cell': 'unknown', 'missing_shared': [], 'ahead': 0, 'behind': 0}
+    short = pin[:short_len]
+    if not head:
+        return {'status': 'no_head', 'cell': f'{short} (upstream ref unknown)', 'missing_shared': [], 'ahead': 0, 'behind': 0}
+    if pin == head:
+        return {'status': 'current', 'cell': f'{short} (up to date)', 'missing_shared': [], 'ahead': 0, 'behind': 0}
+    if not git_rev_parse(repo, f'{pin}^{{commit}}'):
+        return {
+            'status': 'unfetched',
+            'cell': f'{short} (not in local history / different branch)',
+            'missing_shared': [],
+            'ahead': 0,
+            'behind': 0,
+        }
+    behind_all = git_log_range(repo, pin, head)
+    ahead_all = git_log_range(repo, head, pin)
+    behind_rel = [(s, m) for s, m in behind_all if is_relevant_to_project(m, project_id)]
+    if ahead_all and not behind_all:
+        return {
+            'status': 'ahead',
+            'cell': f'{short} ({len(ahead_all)} ahead)',
+            'missing_shared': [],
+            'ahead': len(ahead_all),
+            'behind': 0,
+        }
+    if ahead_all and behind_all:
+        return {
+            'status': 'diverged',
+            'cell': f'{short} (diverged: {len(ahead_all)} ahead, {len(behind_rel)} shared / {len(behind_all)} total behind)',
+            'missing_shared': behind_rel,
+            'ahead': len(ahead_all),
+            'behind': len(behind_all),
+        }
+    return {
+        'status': 'behind',
+        'cell': f'{short} ({len(behind_rel)} shared / {len(behind_all)} total behind)',
+        'missing_shared': behind_rel,
+        'ahead': 0,
+        'behind': len(behind_all),
+    }
+
+
 def classify_commit_owner(subject: str) -> str | None:
     """Return canonical game ID if the commit subject is scoped to one game, else None (shared)."""
     m = re.match(r'^([^:]{2,32}):\s', subject)
@@ -264,20 +311,18 @@ def cmd_status(args: argparse.Namespace) -> int:
         v_pin = p['vita3k']
         r_pin = p['recomp']
 
-        v_missing_all = git_log_range(vita3k_dir, str(v_pin), v_head) if (v_pin and v_head) else []
-        v_missing_rel = [(s, m) for s, m in v_missing_all if is_relevant_to_project(m, pid)]
-        r_missing_all = git_log_range(recomp_dir, str(r_pin), r_head) if (r_pin and r_head) else []
-        r_missing_rel = [(s, m) for s, m in r_missing_all if is_relevant_to_project(m, pid)]
+        v_cmp = compare_pin(vita3k_dir, str(v_pin) if v_pin else None, v_head, pid, 9)
+        r_cmp = compare_pin(recomp_dir, str(r_pin) if r_pin else None, r_head, pid, 7)
 
-        v_cell = f'{str(v_pin)[:9]} ({len(v_missing_rel)} shared / {len(v_missing_all)} total behind)' if v_pin else 'unknown'
-        r_cell = f'{str(r_pin)[:7]} ({len(r_missing_rel)} shared / {len(r_missing_all)} total behind)' if r_pin else 'unknown'
-        table_rows.append([pid, v_cell, r_cell])
+        table_rows.append([pid, str(v_cmp['cell']), str(r_cmp['cell'])])
         report_items.append({
             'project': pid,
             'vita3k_pin': v_pin,
-            'vita3k_missing_shared': v_missing_rel,
+            'vita3k_status': v_cmp['status'],
+            'vita3k_missing_shared': v_cmp['missing_shared'],
             'recomp_pin': r_pin,
-            'recomp_missing_shared': r_missing_rel,
+            'recomp_status': r_cmp['status'],
+            'recomp_missing_shared': r_cmp['missing_shared'],
         })
 
     defaults, profile_matrix = parse_game_profiles(vita3k_dir)

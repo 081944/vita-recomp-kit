@@ -74,6 +74,50 @@ class FleetAuditTests(unittest.TestCase):
             self.assertEqual(matrix['shinobido2']['show_trophies'], 'OFF (explicit)')
             self.assertEqual(matrix['shinobido2']['screen_latch'], 'yes')
 
+    def test_compare_pin_states(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            env = {
+                'GIT_AUTHOR_NAME': 'test',
+                'GIT_AUTHOR_EMAIL': 'test@example.com',
+                'GIT_COMMITTER_NAME': 'test',
+                'GIT_COMMITTER_EMAIL': 'test@example.com',
+            }
+            def git(*args: str) -> str:
+                r = subprocess.run(['git', '-C', str(repo), *args], check=True, text=True, capture_output=True, env={**__import__('os').environ, **env})
+                return r.stdout.strip()
+
+            git('init', '-b', 'main')
+            (repo / 'a.txt').write_text('1\n', encoding='utf-8')
+            git('add', 'a.txt')
+            git('commit', '--no-gpg-sign', '-m', 'base commit')
+            base = git('rev-parse', 'HEAD')
+
+            (repo / 'a.txt').write_text('2\n', encoding='utf-8')
+            git('commit', '--no-gpg-sign', '-am', 'game-frontend: shared fix')
+            head = git('rev-parse', 'HEAD')
+
+            git('checkout', '-q', '-b', 'side', base)
+            (repo / 'b.txt').write_text('side\n', encoding='utf-8')
+            git('add', 'b.txt')
+            git('commit', '--no-gpg-sign', '-m', 're-nova: side branch commit')
+            side = git('rev-parse', 'HEAD')
+
+            self.assertEqual(fleet_audit.compare_pin(repo, head, head, 'utakata', 7)['status'], 'current')
+            behind = fleet_audit.compare_pin(repo, base, head, 'utakata', 7)
+            self.assertEqual(behind['status'], 'behind')
+            self.assertEqual(len(behind['missing_shared']), 1)
+            ahead = fleet_audit.compare_pin(repo, head, base, 'utakata', 7)
+            self.assertEqual(ahead['status'], 'ahead')
+            diverged = fleet_audit.compare_pin(repo, side, head, 're-nova', 7)
+            self.assertEqual(diverged['status'], 'diverged')
+            self.assertEqual(diverged['ahead'], 1)
+            self.assertEqual(diverged['behind'], 1)
+            unfetched = fleet_audit.compare_pin(repo, '0' * 40, head, 're-nova', 7)
+            self.assertEqual(unfetched['status'], 'unfetched')
+            self.assertIn('not in local history', unfetched['cell'])
+
 
 if __name__ == '__main__':
     unittest.main()
