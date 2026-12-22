@@ -110,6 +110,7 @@ class ToolchainObtainTests(unittest.TestCase):
             dest = os.path.join(tmp, 'file.bin')
             with mock.patch.object(toolchain.urllib.request, 'urlopen', side_effect=cert_err), \
                  mock.patch.object(toolchain, 'windows_curl', return_value='curl.exe'), \
+                 mock.patch.object(toolchain.subprocess, 'CREATE_NO_WINDOW', 0x08000000, create=True), \
                  mock.patch.object(toolchain.subprocess, 'run', side_effect=fake_run):
                 with self.assertRaises(toolchain.SlowDownload):
                     toolchain.get('https://primary.example/file.bin', dest, min_speed=toolchain.MIN_SPEED)

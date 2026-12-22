@@ -46,6 +46,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -65,6 +66,31 @@ def step_error(folder):
             return f.read().strip()
     except OSError:
         return ''
+
+
+def stop_after_dump(proc, folder, modules):
+    """On macOS SDL turns SIGTERM into a normal quit event. Wait for a full
+    second of stable output before quitting, retaining the frontend timeout
+    if the game never loads all requested modules."""
+    previous = None
+    stable = 0
+    while True:
+        try:
+            proc.wait(timeout=0.25)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        try:
+            files = [next(Path(folder).glob(f'*_{name}.elf')) for name in modules]
+            state = [(f, f.stat().st_size, f.stat().st_mtime_ns) for f in files]
+        except (OSError, StopIteration):
+            previous = None
+            continue
+        stable = stable + 1 if state == previous and all(size for _, size, _ in state) else 0
+        previous = state
+        if stable >= 4:
+            proc.terminate()
+            return
 
 
 def main():
@@ -126,7 +152,7 @@ def main():
     os.makedirs(fs, exist_ok=True)
     os.makedirs(work, exist_ok=True)
 
-    def front_end(args, extra_env=None, drop=None):
+    def front_end(args, extra_env=None, drop=None, watch=None):
         """Run the front end; output lines matching drop are left out."""
         env = dict(os.environ, **(extra_env or {}))
         cmd = [exe, '--game', bin_dir, '--vita-fs', fs] + args
@@ -134,10 +160,16 @@ def main():
             return subprocess.run(cmd, cwd=bin_dir, env=env).returncode
         proc = subprocess.Popen(cmd, cwd=bin_dir, env=env, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, text=True, errors='replace')
+        if watch:
+            monitor = threading.Thread(target=stop_after_dump, args=(proc, *watch), daemon=True)
+            monitor.start()
         for line in proc.stdout:
             if not drop.search(line):
                 sys.stdout.write(line)
-        return proc.wait()
+        result = proc.wait()
+        if watch:
+            monitor.join()
+        return result
 
     # 1. firmware and game (--android-only without --install: the game installed already)
     if reuse:
@@ -198,8 +230,11 @@ def main():
             seconds = a.dump_seconds or p.dump_seconds
             print(f'running the game for {seconds} s to write the modules')
             # on the JIT; dynarmic notes every memory fault it passes on to Vita3K (Linux: thousands, harmless)
-            front_end(['--dump-elfs', str(seconds)], {'SSD_AOT': 'none', 'SSD_AOT_NATIVE': '0'},
-                      re.compile(r'^Unhandled SIG(SEGV|BUS) at '))
+            watch = (dumps, selected_modules) if p.macos_stop_after_dump else None
+            result = front_end(['--dump-elfs', str(seconds)], {'SSD_AOT': 'none', 'SSD_AOT_NATIVE': '0'},
+                               re.compile(r'^Unhandled SIG(SEGV|BUS) at '), watch)
+            if watch and result:
+                sys.exit(f'module capture exited with status {result}: see {os.path.join(bin_dir, p.id, "vita3k.log")}')
         elf_dir = os.path.join(work, 'elf')
         os.makedirs(elf_dir, exist_ok=True)
         for m in selected_modules:

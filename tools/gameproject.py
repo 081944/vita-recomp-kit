@@ -19,6 +19,7 @@ game.json:
                                               to recompile.py --overrides (project paths; a release
                                               carries them, make-setup.py)
     "dump_seconds": 45,                       how long --dump-elfs runs the game
+    "macos_stop_after_dump": true,            quit once all requested module files are stable
     "dist_readme": "docs/dist-readme.txt",    README.txt of the packaged folder (project path)
     "dist_readme_linux": "docs/dist-readme-linux.txt",   the same on Linux (default: dist_readme)
     "dist_files": {"run-player2.bat": "..."}  more files written into the packaged folder (Windows)
@@ -79,6 +80,7 @@ class Project:
         self.load_bases = g.get('load_bases', {})
         self.recomp_overrides = g.get('recomp_overrides', {})
         self.dump_seconds = g.get('dump_seconds', 45)
+        self.macos_stop_after_dump = MACOS and g.get('macos_stop_after_dump', False)
         if WINDOWS:
             self.dist_readme, self.dist_files = g.get('dist_readme'), g.get('dist_files', {})
         elif MACOS:
