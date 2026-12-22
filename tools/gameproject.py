@@ -24,6 +24,7 @@ game.json:
     "dist_files": {"run-player2.bat": "..."}  more files written into the packaged folder (Windows)
     "dist_files_linux": {"run-player2.sh": "..."}   the same on Linux (written executable)
     "dist_readme_macos", "dist_files_macos"   the same on macOS (default: none of the Linux files)
+    "macos_icon": "assets/icon.png",          optional project PNG, overrides the frontend ICO
     "release_files": ["recomplauncher.json"]  project files copied as they are to the top of a
                                               release's folder (make-setup.py), on every platform
     "android_package": "io.github.vitarecomps.shinobido2"   the game's APK (android.py; default

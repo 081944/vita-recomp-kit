@@ -551,6 +551,17 @@ def build_linux(a, lock, p, out):
     finish(a, out, 'gztar')
 
 
+def macos_icon(root, source):
+    """Resolve an explicitly requested project PNG before signing the app."""
+    root = os.path.realpath(root)
+    if not isinstance(source, str) or os.path.isabs(source) or not source.lower().endswith('.png'):
+        sys.exit('macos_icon must be a project-relative PNG path')
+    path = os.path.realpath(os.path.join(root, source))
+    if os.path.commonpath([root, path]) != root or not os.path.isfile(path):
+        sys.exit(f'missing or out-of-project macos_icon: {source}')
+    return path
+
+
 def build_macos(a, lock, p, out):
     """macOS (Apple Silicon): '<Name>.app', which runs <id>.arm64 itself with MoltenVK beside it,
     setup/python (python-build-standalone); a .tar.gz."""
@@ -572,7 +583,9 @@ def build_macos(a, lock, p, out):
         # again as a whole)
         subprocess.run(['strip', '-S', os.path.join(tmp, exe)], check=True)
         png = os.path.join(tmp, p.id + '.png')
-        if os.path.exists(os.path.join(bin_dir, p.id + '.ico')):
+        if 'macos_icon' in game:
+            png = macos_icon(p.root, game['macos_icon'])
+        elif os.path.exists(os.path.join(bin_dir, p.id + '.ico')):
             ico_to_png(os.path.join(bin_dir, p.id + '.ico'), png)
         importer.mac_bundle(os.path.join(tmp, exe), game, app, png)
     missing = missing_macos_libs(os.path.join(app, 'Contents', 'MacOS', game['id']))

@@ -266,6 +266,8 @@ def mac_bundle(exe, game, app, png, game_dir=None):
     icns = os.path.join(app, 'Contents', 'Resources', game['id'] + '.icns')
     if png and os.path.exists(png) and mac_icns(png, icns):
         info['CFBundleIconFile'] = game['id']
+    elif 'macos_icon' in game:
+        sys.exit('could not build the requested macOS app icon')
     with open(os.path.join(app, 'Contents', 'Info.plist'), 'wb') as f:
         plistlib.dump(info, f)
     # one ad hoc signature over the bundle (its Info.plist bound), as an app built by Xcode has
