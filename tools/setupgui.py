@@ -186,12 +186,28 @@ class Window:
         dump.columnconfigure(1, weight=1)
         self.parts = [Part(self, dump, 0, 'game', True), Part(self, dump, 2, 'update', False)]
         self.addons = []
-        self.addon_frame = dump
-        self.addon_row = 4
+        self.addon_box = ttk.Frame(dump)
+        self.addon_box.columnconfigure(0, weight=1)
+        canvas = self.addon_canvas = tk.Canvas(self.addon_box, width=1, height=1, highlightthickness=0)
+        canvas.grid(row=0, column=0, sticky='ew')
+        scroll = ttk.Scrollbar(self.addon_box, command=canvas.yview)
+        scroll.grid(row=0, column=1, sticky='ns')
+        canvas.configure(yscrollcommand=scroll.set)
+        self.addon_frame = ttk.Frame(canvas)
+        self.addon_frame.columnconfigure(1, weight=1)
+        item = canvas.create_window(0, 0, window=self.addon_frame, anchor='nw')
+        canvas.bind('<Configure>', lambda e: canvas.itemconfigure(item, width=e.width))
+        self.addon_frame.bind('<Configure>', self.resize_addons)
+        self.root.bind('<MouseWheel>', self.scroll_addons, add='+')
+        if not WINDOWS and not MACOS:
+            for button in ('<Button-4>', '<Button-5>'):
+                self.root.bind(button, self.scroll_addons, add='+')
         self.add_button = self.widget(ttk.Button, dump, 'pick_addon', command=self.add_addon)
-        self.add_button.grid(row=100, column=1, sticky='w', pady=(4, 0))
+        self.add_button.grid(row=5, column=1, sticky='w', pady=(4, 0))
+        self.widget(ttk.Button, dump, 'folder', command=lambda: self.add_addon(folder=True)).grid(
+            row=5, column=3, padx=2, pady=(4, 0))
         self.dump_note = ttk.Label(dump, foreground='gray', text=self.text('dump_hint'), wraplength=560, justify='left')
-        self.dump_note.grid(row=101, column=1, sticky='w')
+        self.dump_note.grid(row=6, column=1, sticky='w')
         self.check_pending = None
         self.parts[0].path.trace_add('write', self.watch_dump)
         self.extra_options = None
@@ -363,11 +379,28 @@ class Window:
         if d:
             self.offline.set(os.path.normpath(d))
 
-    def add_addon(self):
-        part = Part(self, self.addon_frame, self.addon_row, 'addon_number', False, count=len(self.addons) + 1)
+    def resize_addons(self, event):
+        canvas = self.addon_canvas
+        canvas.configure(height=min(event.height, canvas.winfo_screenheight() // 6, 180),
+                         scrollregion=canvas.bbox('all'))
+
+    def scroll_addons(self, event):
+        canvas = self.addon_canvas
+        target = canvas.winfo_containing(event.x_root, event.y_root)
+        if target and str(target).startswith(str(canvas)) and canvas.yview() != (0.0, 1.0):
+            canvas.yview_scroll(-1 if event.num == 4 or event.delta > 0 else 1, 'units')
+
+    def add_addon(self, folder=False):
+        index = len(self.addons)
+        part = Part(self, self.addon_frame, index * 2, 'addon_number', False, count=index + 1)
         self.addons.append(part)
-        self.addon_row += 2
-        part.pick_file()
+        self.addon_box.grid(row=4, column=0, columnspan=4, sticky='ew')
+        if folder:
+            part.pick_folder()
+        else:
+            part.pick_file()
+        self.root.update_idletasks()
+        self.addon_canvas.yview_moveto(1)
 
     def write(self, text):
         self.log['state'] = 'normal'

@@ -57,6 +57,57 @@ UTAKATA_GAME = {
 }
 
 
+class AddonFolderTests(unittest.TestCase):
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location('desktop_setup', TOOLS / 'setup.py')
+        self.setup = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.setup)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.args = ['--install', tmp.name]
+
+    def pair(self, index, category='ac'):
+        cid = f'TEST-{index}'.encode()
+        sfo = make_sfo({'TITLE_ID': 'PCSG00351', 'CATEGORY': category})
+        header = bytearray(0x110)
+        struct.pack_into('>4s4xII', header, 0, b'\x7fPKG', 0x100, 1)
+        struct.pack_into('>48s', header, 0x30, cid)
+        struct.pack_into('>IIII', header, 0x100, 14, 8, len(header), len(sfo))
+        pkg = self.root / f'pack {index:02}.PKG'
+        pkg.write_bytes(header + sfo)
+        rif = self.root / f'licence {99-index}.Rif'
+        rif.write_bytes(bytes(8) + dumpinfo.FAKE_AID + cid.ljust(0x1f0, b'\0'))
+        return [str(pkg), '--license', str(rif)]
+
+    def expand(self):
+        return self.setup.with_pkg_licences(self.args, ['PCSG00351'])
+
+    def test_batch_matches_by_id_and_uses_addon_only_install(self):
+        expected = [self.pair(i) for i in range(25)]
+        self.assertEqual(self.setup.addon_parts(self.expand(), str(self.root)), expected)
+
+    def test_missing_and_ambiguous(self):
+        self.pair(1)
+        _, _, licence = self.pair(2)
+        duplicate = self.root / 'duplicate.rif'
+        duplicate.write_bytes(Path(licence).read_bytes())
+        with self.assertRaisesRegex(ValueError, 'pack 02.*found 2'):
+            self.expand()
+        duplicate.unlink()
+        Path(licence).unlink()
+        with self.assertRaisesRegex(ValueError, 'pack 02.*found 0'):
+            self.expand()
+
+    def test_other_content_and_explicit_licence(self):
+        self.assertEqual(self.expand(), self.args)
+        group = self.pair(1, 'gd')
+        with self.assertRaisesRegex(ValueError, 'expected an add-on'):
+            self.expand()
+        self.args = ['--install', *group]
+        self.assertEqual(self.expand(), self.args)
+
+
 class MissingUpdateTests(unittest.TestCase):
     def _write_zip(self, path, members):
         with zipfile.ZipFile(path, 'w') as z:

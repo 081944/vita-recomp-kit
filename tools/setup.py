@@ -350,10 +350,17 @@ def part_groups(parts):
     return groups
 
 
-def with_pkg_licences(parts):
+def with_pkg_licences(parts, title_ids):
     """A pkg given without its licence takes the one beside it, as dumps keep it (work.bin, a .rif)."""
     out = []
     for g in part_groups(parts):
+        if len(g) == 1 and os.path.isdir(g[0]):
+            pairs = dumpinfo.addon_pairs(g[0], title_ids)
+            if pairs:
+                print(f'{g[0]}: {len(pairs)} add-ons')
+                for pkg, licence in pairs:
+                    out += ['--install', pkg, '--license', licence]
+                continue
         out += ['--install'] + g
         if g[0].lower().endswith('.pkg') and len(g) == 1:
             lic = dumpinfo.find_licence(g[0])
@@ -804,11 +811,14 @@ def setup(argv, game):
     print(f'{game["name"]}: setup')
     if interactive:
         parts = ask_parts(game)
-    parts = with_pkg_licences(parts)
+    ids = [game['title_id']] + game.get('other_title_ids', [])
+    try:
+        parts = with_pkg_licences(parts, ids)
+    except (OSError, ValueError) as exc:
+        sys.exit(f'Not installed: {exc}')
     out = OUT
     # a dump without the game itself (only its update) fails at the install: said before the downloads.
     # An update alone is fine when the game is installed in the folder already.
-    ids = [game['title_id']] + game.get('other_title_ids', [])
     install_paths = [parts[k + 1] for k in range(0, len(parts), 2) if parts[k] == '--install']
     if parts and not any(os.path.exists(os.path.join(out, 'fs', 'ux0', 'app', t, 'eboot.bin')) for t in ids):
         missing = dumpinfo.missing_game(install_paths, ids)

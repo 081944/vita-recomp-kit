@@ -92,6 +92,44 @@ def find_licence(path):
     return os.path.join(folder, rifs[0]) if len(rifs) == 1 else ''
 
 
+def addon_pairs(folder, title_ids):
+    """Expand a flat DLC folder. Leave extracted dumps and mods to the native installer."""
+    with os.scandir(folder) as entries:
+        files = sorted((e.path for e in entries if e.is_file()), key=str.casefold)
+    packages = [p for p in files if p.lower().endswith('.pkg')]
+    if not packages or inspect(folder):
+        return []
+
+    licences = {}
+    for path in files:
+        if path.lower().endswith('.rif') or os.path.basename(path).lower() == 'work.bin':
+            with open(path, 'rb') as f:
+                data = f.read(0x200)
+            # SceNpDrmLicense.content_id
+            cid = data[0x10:0x40].split(b'\0', 1)[0]
+            if len(data) == 0x200 and cid:
+                licences.setdefault(cid, []).append(path)
+
+    pairs = []
+    seen = set()
+    for path in packages:
+        sfo = pkg_sfo(path)
+        if sfo.get('CATEGORY') != 'ac' or sfo.get('TITLE_ID') not in title_ids:
+            raise ValueError(f'{path}: expected an add-on for {" or ".join(title_ids)}. '
+                             'Select the game and update separately.')
+        with open(path, 'rb') as f:
+            # PkgHeader.content_id
+            cid = f.read(0x60)[0x30:0x60].split(b'\0', 1)[0]
+        if not cid or cid in seen:
+            raise ValueError(f'{path}: missing or duplicate package content ID.')
+        seen.add(cid)
+        matches = licences.get(cid, [])
+        if len(matches) != 1:
+            raise ValueError(f'{path}: expected one matching licence (.rif or work.bin), found {len(matches)}.')
+        pairs.append((path, matches[0]))
+    return pairs
+
+
 def pkg_sfo(path):
     """A PS Vita pkg's param.sfo, which its header keeps unencrypted (info block 14: offset, size), as
     Vita3K's install_pkg reads it; {} for anything else."""
