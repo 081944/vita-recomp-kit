@@ -239,7 +239,8 @@ def push(a, project):
     if not a.serial:
         device = Device(device.adb[0], choose_device(device, a))
     package = a.package or project.android_package
-    files = f'/sdcard/Android/data/{package}/files'
+    storage_folder = re.sub(r'[^A-Za-z0-9]', '', project.name) or 'SoulSacrificeDelta'
+    files = f'/sdcard/Games/{storage_folder}'
     ini = f'{files}/{project.id}.ini'
 
     if a.apk:
@@ -253,10 +254,11 @@ def push(a, project):
             sys.exit(f'installing the APK failed:\n{out.strip()}')
     if f'package:{package}' not in device.shell(f'pm list packages {package}'):
         sys.exit(f'{package} is not installed on the device: pass --apk')
+    # Grant All files access so the app can read/write /sdcard/Games/<GameName>
+    device.shell(f'appops set {package} MANAGE_EXTERNAL_STORAGE allow', check=False)
 
-    # the app's folder: the device's shell may make it (adb push may not, see below); the game writes
-    # its settings file there at its first start
-    device.shell(f'mkdir -p {files} && chmod g+rwX {files}', check=False)
+    # the game's folder under /sdcard/Games/<GameName>
+    device.shell(f'mkdir -p {files} {files}/save && chmod g+rwX {files} {files}/save', check=False)
     if not device.exists(files):
         sys.exit(f'{files} could not be made: start the game on the device once, then run this again')
     if a.driver and not device.exists(ini):
